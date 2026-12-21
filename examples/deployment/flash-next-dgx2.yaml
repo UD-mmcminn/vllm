@@ -1,0 +1,80 @@
+# Set the image, node hostname and PVC. Match the pod labels and port to the
+# existing llm-d InferencePool in the same namespace. Keep the image entrypoint.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flash-next-dgx2
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  progressDeadlineSeconds: 2400
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: flash-next-dgx2
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: flash-next-dgx2
+        llm-d.ai/engine-type: vllm
+        llm-d.ai/inferenceServing: "true"
+        llm-d.ai/model: flash-next
+        llm-d.ai/role: prefill-decode
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 180
+      nodeSelector:
+        kubernetes.io/hostname: replace-with-dgx2-hostname
+      containers:
+        - name: vllm
+          image: registry.example.com/inference/flash-next-dgx2:sm70
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: FLASH_NEXT_MODEL
+              value: /models/flash-next/snapshots/de4b8e4d43b917e7706784d8bb445c9af86a3540
+          resources:
+            requests:
+              cpu: "16"
+              memory: 256Gi
+              nvidia.com/gpu: 16
+            limits:
+              memory: 512Gi
+              nvidia.com/gpu: 16
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 180
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: model
+              mountPath: /models/flash-next
+              readOnly: true
+            - name: shm
+              mountPath: /dev/shm
+            - name: cache
+              mountPath: /tmp/cache
+      volumes:
+        - name: model
+          persistentVolumeClaim:
+            # Root contains blobs/ and snapshots/ from the same HF model repository.
+            claimName: replace-with-flash-next-pvc
+            readOnly: true
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi
+        - name: cache
+          emptyDir: {}

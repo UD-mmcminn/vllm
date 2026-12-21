@@ -17,6 +17,8 @@ import pytest
 import torch
 
 import vllm.model_executor.layers.fused_moe.router.gate_linear as gate_linear_mod
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config.device import DeviceConfig
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 
 
@@ -92,6 +94,34 @@ def test_non_rocm_non_cuda_disables_fused_gemm(monkeypatch):
     # Neither the CUDA specialized path nor the ROCm branch applies.
     gate = _make_gate(monkeypatch, is_rocm=False, is_cuda=False)
     assert not gate.allow_cublas_router_gemm
+
+
+def test_fp32_router_projects_half_inputs_without_rounding_logits(dist_init):
+    """FP32 routing must promote the projection, not only its finished logits."""
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    with set_current_vllm_config(config), torch.device("cpu"):
+        gate = GateLinear(
+            4,
+            3,
+            params_dtype=torch.float16,
+            out_dtype=torch.float32,
+            force_fp32_compute=True,
+        )
+        checkpoint_weight = torch.tensor(
+            [[1, 0.5, 0.25, 0.125], [0.5, 1, 0.125, 0.25], [0.25, 0.125, 1, 0.5]],
+            dtype=torch.float16,
+        )
+        gate.weight_loader(gate.weight, checkpoint_weight)
+        assert gate.weight.dtype == torch.float32
+        gate.quant_method.process_weights_after_loading(gate)
+        inputs = torch.tensor(
+            [[1, 1, 1, 1 / 1024], [1 / 1024, 1, 1, 1]], dtype=torch.float16
+        )
+        actual, _ = gate(inputs)
+        expected = torch.nn.functional.linear(inputs.float(), checkpoint_weight.float())
+        assert actual.dtype == torch.float32
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert (actual != actual.half().float()).any()
 
 
 def test_rocm_set_out_dtype_enables_fused_gemm(monkeypatch):

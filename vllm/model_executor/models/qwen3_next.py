@@ -142,6 +142,7 @@ class Qwen3NextSparseMoeBlock(nn.Module):
         vllm_config: VllmConfig,
         prefix: str = "",
         reduce_results: bool = True,
+        router_dtype: torch.dtype | None = None,
     ):
         super().__init__()
 
@@ -199,6 +200,9 @@ class Qwen3NextSparseMoeBlock(nn.Module):
         self.gate = GateLinear(
             config.hidden_size,
             config.num_experts,
+            params_dtype=router_dtype,
+            out_dtype=router_dtype,
+            force_fp32_compute=router_dtype == torch.float32,
             prefix=f"{prefix}.gate",
         )
 
@@ -233,6 +237,7 @@ class Qwen3NextSparseMoeBlock(nn.Module):
                 None if self.replicate_shared_expert else self.shared_expert
             ),
             gate=self.gate,
+            router_logits_dtype=router_dtype,
             num_experts=self.n_routed_experts,
             top_k=config.num_experts_per_tok,
             hidden_size=config.hidden_size,

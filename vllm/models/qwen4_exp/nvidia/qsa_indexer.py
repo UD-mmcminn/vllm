@@ -27,6 +27,14 @@ if TYPE_CHECKING:
     from .qsa import Qwen4ExpQSAAttention
 
 
+def _indexer_rmsnorm(x: torch.Tensor, norm: GemmaRMSNorm) -> torch.Tensor:
+    if x.dtype == torch.float16:
+        return cast(torch.Tensor, norm.forward_native(x))
+    from flashinfer.norm import gemma_rmsnorm
+
+    return gemma_rmsnorm(x, norm.weight, norm.variance_epsilon)
+
+
 def apply_qsa_rope(
     rotary_emb: nn.Module,
     positions: torch.Tensor,
@@ -108,8 +116,9 @@ class QSAIndexer(nn.Module):
         super().__init__()
         if vllm_config.cache_config is None:
             raise ValueError("QSA requires a paged KV cache")
-        if vllm_config.model_config.dtype != torch.bfloat16:
-            raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
+        model_dtype = vllm_config.model_config.dtype
+        if model_dtype not in (torch.float16, torch.bfloat16):
+            raise NotImplementedError("Qwen4Exp QSA requires FP16 or BF16")
 
         self.layer_id = int(layer_id)
         self.index_n_heads = int(config.indexer_n_heads)
@@ -150,21 +159,28 @@ class QSAIndexer(nn.Module):
         # Plain e4m3 without scales: Q and the compressed K are RMSNormed
         # before quantization, and the logits kernels dot fp8 x fp8 directly.
         self.indexer_kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(
-            "bf16"
+            "fp16" if model_dtype == torch.float16 else "bf16"
         )
         if self.indexer_kv_dtype == "fp8":
             indexer_dtype = torch.float8_e4m3fn
         elif self.indexer_kv_dtype == "bf16":
             indexer_dtype = torch.bfloat16
+        elif self.indexer_kv_dtype == "fp16":
+            indexer_dtype = torch.float16
         else:
             raise NotImplementedError(
                 f"indexer_kv_dtype={self.indexer_kv_dtype!r} is not supported "
-                "by the Qwen4Exp QSA indexer (only 'bf16' or 'fp8')."
+                "by the Qwen4Exp QSA indexer (only 'fp16', 'bf16' or 'fp8')."
+            )
+        if model_dtype == torch.float16 and indexer_dtype != torch.float16:
+            raise NotImplementedError(
+                "FP16 Qwen4Exp requires an FP16 indexer cache; "
+                "use indexer_kv_dtype='auto' or 'fp16'"
             )
         self.indexer_dtype = indexer_dtype
         self.raw_key_cache = QSARawKeyCache(
             head_size=self.index_head_dim,
-            dtype=torch.bfloat16,
+            dtype=model_dtype,
             cache_rope_positions=vllm_config.model_config.uses_mrope,
             prefix=f"{cache_prefix}raw_key_cache",
             cache_config=cache_config,
@@ -320,13 +336,10 @@ class QSAIndexer(nn.Module):
             )
         else:
             # Unfused reference path
-            from flashinfer.norm import gemma_rmsnorm
-
             q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
-            q = gemma_rmsnorm(
+            q = _indexer_rmsnorm(
                 q.reshape(-1, self.index_head_dim),
-                self.q_layernorm.weight,
-                self.q_layernorm.variance_epsilon,
+                self.q_layernorm,
             ).reshape_as(q)
             q = apply_qsa_rope(self.rotary_emb, positions, q)
             q = q.to(self.indexer_dtype)
@@ -353,10 +366,9 @@ class QSAIndexer(nn.Module):
                 self.compress_ratio,
                 rope_position_cache,
             )
-            compressed_keys = gemma_rmsnorm(
+            compressed_keys = _indexer_rmsnorm(
                 pooled.reshape(-1, self.index_head_dim),
-                self.k_layernorm.weight,
-                self.k_layernorm.variance_epsilon,
+                self.k_layernorm,
             ).reshape(-1, 1, self.index_head_dim)
             if getattr(self.rotary_emb, "mrope_section", None):
                 first_positions = first_positions.transpose(0, 1)

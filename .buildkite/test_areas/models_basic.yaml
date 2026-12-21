@@ -453,14 +453,22 @@ steps:
   device: cpu-small
   source_file_dependencies:
   - vllm/models/qwen4_exp/
+  - vllm/model_executor/layers/linear.py
+  - vllm/model_executor/model_loader/default_loader.py
+  - vllm/model_executor/warmup/kernel_warmup.py
+  - vllm/model_executor/warmup/minimax_m3_msa_warmup.py
   - vllm/config/compilation.py
   - vllm/v1/attention/backends/short_conv_attn.py
   - tests/models/qwen4_exp/
+  - tests/model_executor/model_loader/test_stacked_shard_tracking.py
+  - tests/model_executor/test_flashinfer_autotune_warmup.py
   commands:
     - >-
       pytest -v -s
       models/qwen4_exp/test_config.py
       models/qwen4_exp/test_ple.py
+      model_executor/model_loader/test_stacked_shard_tracking.py
+      model_executor/test_flashinfer_autotune_warmup.py::test_minimax_warmup_import_does_not_load_optional_cuda_dependencies
 
 - label: ":nvidia: (B200) Qwen3.5"
   key: qwen3-5-unit-tests-b200

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.common import qsa_indexer as qsa_common
 from vllm.models.qwen4_exp.common.qsa_indexer import (
     QSAIndexerMetadataBuilder,
@@ -30,6 +31,29 @@ requires_qsa_metadata_kernels = pytest.mark.skipif(
     not current_platform.is_cuda_alike() or not HAS_TRITON,
     reason="QSA metadata kernels require CUDA or ROCm and Triton",
 )
+
+
+def test_qsa_fp16_unfused_norm_matches_fp32() -> None:
+    """The FP16 fallback keeps FP32 reductions without requiring FlashInfer."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.device import DeviceConfig
+
+    cuda_initialized = torch.cuda.is_initialized()
+    torch.manual_seed(19)
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    with set_current_vllm_config(config), torch.device("cpu"):
+        norm = GemmaRMSNorm(128).to(dtype=torch.float16)
+        with torch.no_grad():
+            norm.weight.copy_(torch.randn_like(norm.weight) * 0.2)
+        x = torch.randn(3, 128, dtype=torch.float16)
+        expected = x.float() * torch.rsqrt(
+            x.float().square().mean(-1, keepdim=True) + norm.variance_epsilon
+        )
+        expected *= 1.0 + norm.weight.float()
+
+        actual = qsa_indexer._indexer_rmsnorm(x, norm)
+    torch.testing.assert_close(actual, expected.to(x.dtype))
+    assert torch.cuda.is_initialized() == cuda_initialized
 
 
 def test_qsa_mtp_index_share_updates_cache_but_skips_selection(
@@ -973,27 +997,59 @@ def test_qsa_block_expansion_correctness() -> None:
         "use_prefill_config",
         "num_requests",
         "fp8",
+        "dtype",
     ),
     [
         # Production page sizes from hybrid-cache block alignment: 784/800
         # at TP4 and 1568/1600 at TP1/TP2 (no-MTP / MTP num_spec=3). Head
         # splits are per-rank TP1/TP2/TP4; the largest batch runs both
         # use_prefill_config variants.
-        pytest.param(1, 24, 2, 1600, True, 2, False, id="tp1_r1"),
-        pytest.param(16, 12, 1, 1600, True, 3, False, id="tp2_r16"),
-        pytest.param(32, 6, 1, 800, True, 5, False, id="tp4_r32"),
-        pytest.param(128, 24, 2, 1568, True, 7, False, id="tp1_r128"),
-        pytest.param(257, 6, 1, 800, True, 13, False, id="tp4_r257"),
-        pytest.param(513, 6, 1, 784, True, 17, False, id="tp4_r513"),
-        pytest.param(700, 6, 1, 800, True, 23, False, id="tp4_r700"),
-        pytest.param(1024, 24, 2, 1600, True, 33, False, id="tp1_r1024"),
-        pytest.param(2048, 24, 2, 1600, True, 63, False, id="tp1_r2048_prefill"),
-        pytest.param(2048, 24, 2, 1600, False, 63, False, id="tp1_r2048_uniform"),
+        pytest.param(1, 24, 2, 1600, True, 2, False, torch.bfloat16, id="tp1_r1"),
+        pytest.param(16, 12, 1, 1600, True, 3, False, torch.bfloat16, id="tp2_r16"),
+        pytest.param(32, 6, 1, 800, True, 5, False, torch.bfloat16, id="tp4_r32"),
+        pytest.param(128, 24, 2, 1568, True, 7, False, torch.bfloat16, id="tp1_r128"),
+        pytest.param(257, 6, 1, 800, True, 13, False, torch.bfloat16, id="tp4_r257"),
+        pytest.param(513, 6, 1, 784, True, 17, False, torch.bfloat16, id="tp4_r513"),
+        pytest.param(700, 6, 1, 800, True, 23, False, torch.bfloat16, id="tp4_r700"),
+        pytest.param(
+            1024, 24, 2, 1600, True, 33, False, torch.bfloat16, id="tp1_r1024"
+        ),
+        pytest.param(
+            2048, 24, 2, 1600, True, 63, False, torch.bfloat16, id="tp1_r2048_prefill"
+        ),
+        pytest.param(
+            2048, 24, 2, 1600, False, 63, False, torch.bfloat16, id="tp1_r2048_uniform"
+        ),
         # fp8_e4m3 K/V caches on the TP1 head split.
-        pytest.param(1, 24, 2, 1600, True, 2, True, id="tp1_r1_fp8"),
-        pytest.param(128, 24, 2, 1568, True, 7, True, id="tp1_r128_fp8"),
-        pytest.param(2048, 24, 2, 1600, True, 63, True, id="tp1_r2048_prefill_fp8"),
-        pytest.param(2048, 24, 2, 1600, False, 63, True, id="tp1_r2048_uniform_fp8"),
+        pytest.param(1, 24, 2, 1600, True, 2, True, torch.bfloat16, id="tp1_r1_fp8"),
+        pytest.param(
+            128, 24, 2, 1568, True, 7, True, torch.bfloat16, id="tp1_r128_fp8"
+        ),
+        pytest.param(
+            2048,
+            24,
+            2,
+            1600,
+            True,
+            63,
+            True,
+            torch.bfloat16,
+            id="tp1_r2048_prefill_fp8",
+        ),
+        pytest.param(
+            2048,
+            24,
+            2,
+            1600,
+            False,
+            63,
+            True,
+            torch.bfloat16,
+            id="tp1_r2048_uniform_fp8",
+        ),
+        pytest.param(1, 6, 1, 800, False, 1, False, torch.float16, id="tp4_r1_fp16"),
+        pytest.param(32, 6, 1, 800, True, 5, False, torch.float16, id="tp4_r32_fp16"),
+        pytest.param(16, 3, 1, 800, False, 3, False, torch.float16, id="tp8_r16_fp16"),
     ],
 )
 def test_qsa_sparse_paged_attention_correctness(
@@ -1004,6 +1060,7 @@ def test_qsa_sparse_paged_attention_correctness(
     use_prefill_config: bool,
     num_requests: int,
     fp8: bool,
+    dtype: torch.dtype,
 ) -> None:
     """QSA sparse paged attention matches the dense reference.
 
@@ -1023,9 +1080,7 @@ def test_qsa_sparse_paged_attention_correctness(
     indexer_budget = 2048
     indexer_compress_ratio = 4
     selection_width = indexer_budget + indexer_compress_ratio - 1
-    q = torch.randn(
-        num_rows, num_query_heads, head_dim, device="cuda", dtype=torch.bfloat16
-    )
+    q = torch.randn(num_rows, num_query_heads, head_dim, device="cuda", dtype=dtype)
     output_gate = torch.randn_like(q)
     kv_cache = torch.randn(
         num_cache_blocks,
@@ -1033,7 +1088,7 @@ def test_qsa_sparse_paged_attention_correctness(
         num_kv_heads,
         2 * head_dim,
         device="cuda",
-        dtype=torch.bfloat16,
+        dtype=dtype,
     )
     k_cache, v_cache = kv_cache.split(head_dim, dim=-1)
     block_table = (
@@ -1133,18 +1188,22 @@ def test_qsa_sparse_paged_attention_correctness(
     )
     expected = expected * torch.sigmoid(output_gate)
 
-    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+    tolerance = 2e-3 if dtype == torch.float16 else 2e-2
+    torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
 
 
 @requires_qsa_kernels
 @pytest.mark.parametrize("decode_query_len", [1, 2, 3, 4])
-def test_qsa_split_selection_correctness(workspace_init, decode_query_len: int) -> None:
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_qsa_split_selection_correctness(
+    workspace_init, decode_query_len: int, dtype: torch.dtype
+) -> None:
     query_lens = [decode_query_len, decode_query_len, 33]
     rows, heads, head_dim = sum(query_lens), 4, 128
     token_topk, compress_ratio = 2048, 4
     torch.manual_seed(13)
-    q = torch.randn(rows, heads, head_dim, device="cuda", dtype=torch.bfloat16)
-    cache = torch.randn(120, 16, 1, head_dim, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(rows, heads, head_dim, device="cuda", dtype=dtype)
+    cache = torch.randn(120, 16, 1, head_dim, device="cuda", dtype=dtype)
     page_table = torch.arange(120, device="cuda", dtype=torch.int32).view(3, 40)
     token_to_req = torch.repeat_interleave(
         torch.arange(3, device="cuda", dtype=torch.int32),

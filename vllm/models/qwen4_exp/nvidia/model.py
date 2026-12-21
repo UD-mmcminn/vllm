@@ -177,7 +177,10 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         reduce_results: bool = True,
     ) -> None:
         super().__init__(
-            vllm_config=vllm_config, prefix=prefix, reduce_results=reduce_results
+            vllm_config=vllm_config,
+            prefix=prefix,
+            reduce_results=reduce_results,
+            router_dtype=torch.float32 if envs.VLLM_FLASH_NEXT_SM70 else None,
         )
         if self.replicate_shared_expert and not self.is_sequence_parallel:
             # Reduce routed outputs before adding replicated shared outputs.
@@ -272,7 +275,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         hc_config = HyperConnectionConfig(
             hc_count=config.hc_count,
             hidden_size=config.hidden_size,
-            params_dtype=torch.bfloat16,
+            params_dtype=vllm_config.model_config.dtype,
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
@@ -480,7 +483,7 @@ class Qwen4ExpModel(nn.Module):
             hc_config = HyperConnectionConfig(
                 hc_count=config.hc_count,
                 hidden_size=config.hidden_size,
-                params_dtype=torch.bfloat16,
+                params_dtype=vllm_config.model_config.dtype,
                 hc_lowrank=config.hc_lowrank,
                 rms_norm_eps=config.rms_norm_eps,
                 hc_per_branch_norm=True,

@@ -949,9 +949,13 @@ def test_ple_device_embedding_allocates_on_active_device(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("fp8_checkpoint", [False, True])
+@pytest.mark.parametrize(
+    "params_dtype,fp8_checkpoint",
+    [(torch.bfloat16, False), (torch.bfloat16, True), (torch.float16, False)],
+)
 def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
     monkeypatch: pytest.MonkeyPatch,
+    params_dtype: torch.dtype,
     fp8_checkpoint: bool,
 ) -> None:
     _mock_etp_group(monkeypatch)
@@ -973,13 +977,13 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
         embedding = Qwen4ExpPLEPinnedHostEmbedding(
             4,
             3,
-            params_dtype=torch.bfloat16,
+            params_dtype=params_dtype,
             padding_size=1,
             prefix="test.ple_embedding",
             embedding_method=embedding_method,
         )
 
-    storage_dtype = torch.float8_e4m3fn if fp8_checkpoint else torch.bfloat16
+    storage_dtype = torch.float8_e4m3fn if fp8_checkpoint else params_dtype
     loaded_weight = (
         torch.arange(12, dtype=torch.float32).reshape(4, 3).to(storage_dtype)
     )
@@ -995,7 +999,7 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
     weight_ptr = embedding.weight.data_ptr()
     embedding.quant_method.process_weights_after_loading(embedding)
     assert embedding.weight.data_ptr() == weight_ptr
-    dequantized = embedding.dequantize(output, torch.bfloat16)
+    dequantized = embedding.dequantize(output, params_dtype)
 
     assert copied == 4
     assert embedding.weight.device.type == "cpu"
@@ -1006,7 +1010,7 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
     expected_scale = 0.25 if fp8_checkpoint else 1.0
     torch.testing.assert_close(
         dequantized,
-        expected.to(torch.bfloat16) * expected_scale,
+        expected.to(params_dtype) * expected_scale,
         rtol=0,
         atol=0,
     )

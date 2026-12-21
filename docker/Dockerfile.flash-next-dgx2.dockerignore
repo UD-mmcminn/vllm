@@ -1,0 +1,19 @@
+# Build from the local fork, including untracked model and kernel sources.
+**
+!CMakeLists.txt
+!LICENSE
+!MANIFEST.in
+!README.md
+!pyproject.toml
+!setup.py
+!cmake/
+!csrc/
+!requirements/
+!tools/build_rust.py
+!tools/serve_flash_next_dgx2.sh
+!vllm/
+**/__pycache__/
+**/*.pyc
+**/*.so*
+vllm/_version.py
+vllm/vllm-rs

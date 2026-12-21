@@ -16,6 +16,12 @@ _TOPK_WORKSPACE_BYTES = 1024 * 1024
 _DECODE_BLOCK_N = 64
 
 
+def _decode_num_warps(dtype: torch.dtype) -> int:
+    if not current_platform.has_device_capability(80):
+        return 4
+    return 1 if dtype == torch.float8_e4m3fn else 2
+
+
 @triton.jit
 def _qsa_mqa_paged_uniform_kernel(
     q_ptr,
@@ -368,8 +374,8 @@ def warmup_qsa_mqa_paged_decode(
             BLOCK_N=_DECODE_BLOCK_N,
             TILES_PER_PROG=tiles_per_program,
             STAGES=2,
-            # tuned on GB300
-            num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+            num_warps=_decode_num_warps(k_cache.dtype),
+            num_stages=1 if not current_platform.has_device_capability(80) else 3,
             grid=(
                 num_requests,
                 triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
@@ -403,11 +409,13 @@ def _prefill_logits(
     )
 
     # tuned on GB300
-    if k_cache.dtype == torch.float8_e4m3fn:
+    if not current_platform.has_device_capability(80):
+        TILE_R, STAGES, num_warps = 4, 1, 4
+    elif k_cache.dtype == torch.float8_e4m3fn:
         TILE_R, STAGES, num_warps = 32, 2, 8
     else:
         TILE_R, STAGES, num_warps = 64, 2, 4
-    BLOCK_N = 64
+    BLOCK_N = 16 if not current_platform.has_device_capability(80) else 64
     K_TILES = 16
     grid = (
         page_table.shape[0],
@@ -436,6 +444,7 @@ def _prefill_logits(
         K_TILES=K_TILES,
         STAGES=STAGES,
         num_warps=num_warps,
+        num_stages=1 if not current_platform.has_device_capability(80) else 3,
     )
     return logits
 
@@ -564,8 +573,8 @@ def qsa_select_paged_decode(
         BLOCK_N=_DECODE_BLOCK_N,
         TILES_PER_PROG=tiles_per_program,
         STAGES=2,
-        # tuned on GB300
-        num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+        num_warps=_decode_num_warps(k_cache.dtype),
+        num_stages=1 if not current_platform.has_device_capability(80) else 3,
     )
     _topk(
         logits,

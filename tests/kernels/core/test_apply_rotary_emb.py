@@ -26,6 +26,58 @@ from vllm.platforms import current_platform
 CUDA_DEVICES = ["cuda:0"]
 
 
+@pytest.mark.parametrize("is_neox_style", [True, False], ids=["neox", "gptj"])
+@pytest.mark.parametrize("batched", [False, True], ids=["3d", "4d"])
+@pytest.mark.parametrize(
+    "contiguous", [False, True], ids=["partial-view", "contiguous"]
+)
+def test_apply_rotary_emb_sm70_without_flash_attention(
+    monkeypatch: pytest.MonkeyPatch,
+    is_neox_style: bool,
+    batched: bool,
+    contiguous: bool,
+) -> None:
+    """SM70 CUDA dispatch needs only FP32 rotary math and a final FP16 cast."""
+    from vllm.config.device import DeviceConfig
+    from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+
+    monkeypatch.setenv("VLLM_FLASH_NEXT_SM70", "1")
+    cuda_initialized = torch.cuda.is_initialized()
+    generator = torch.Generator(device="cpu").manual_seed(1729)
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    with set_current_vllm_config(config), torch.device("cpu"):
+        op = ApplyRotaryEmb(is_neox_style=is_neox_style)
+        shape = (2, 3, 2, 16) if batched else (3, 2, 16)
+        storage = torch.randn(shape, dtype=torch.float16, generator=generator)
+        original = storage.clone()
+        x = storage[..., :8]
+        if contiguous:
+            x = x.contiguous()
+        angles = torch.arange(12, dtype=torch.float32).reshape(3, 4) * 0.16
+        cos, sin = angles.cos().half(), angles.sin().half()
+
+        # Complex multiplication is an independent FP32 rotation reference.
+        if is_neox_style:
+            real, imag = x.float().chunk(2, dim=-1)
+        else:
+            real, imag = x[..., ::2].float(), x[..., 1::2].float()
+        phase = torch.complex(cos.float(), sin.float()).unsqueeze(-2)
+        rotated = torch.complex(real, imag) * phase
+        if is_neox_style:
+            expected = torch.cat((rotated.real, rotated.imag), dim=-1).half()
+        else:
+            expected = (
+                torch.stack((rotated.real, rotated.imag), dim=-1).flatten(-2).half()
+            )
+
+        actual = op.forward_cuda(x, cos, sin)
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert actual.shape == x.shape and actual.dtype == x.dtype
+    assert torch.equal(storage, original)
+    assert torch.cuda.is_initialized() == cuda_initialized
+
+
 @dataclass
 class RotaryEmbeddingTestCase:
     """Test case configuration for RotaryEmbedding dispatch tests."""

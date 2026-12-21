@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import os
+import subprocess
 import sys
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
@@ -24,6 +26,24 @@ from vllm.model_executor.warmup.kernel_warmup import (
 )
 
 pytestmark = pytest.mark.cpu_test
+
+
+def test_minimax_warmup_import_does_not_load_optional_cuda_dependencies():
+    code = """
+import sys
+import torch
+from vllm.model_executor.warmup.minimax_m3_msa_warmup import minimax_m3_msa_warmup
+assert callable(minimax_m3_msa_warmup)
+assert not any(name.startswith('vllm.models.minimax_m3.nvidia') for name in sys.modules)
+assert 'cutlass' not in sys.modules
+assert not torch.cuda.is_initialized()
+"""
+    subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "VLLM_TARGET_DEVICE": "cpu"},
+        check=True,
+        timeout=60,
+    )
 
 
 class _FakeMoERunner:

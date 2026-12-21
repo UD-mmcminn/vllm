@@ -2,11 +2,53 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Which rows the PP sampled-token broadcast must carry."""
 
+from datetime import timedelta
 from unittest.mock import Mock
 
 import numpy as np
+import torch
 
+from vllm.distributed import (
+    cleanup_dist_env_and_memory,
+    init_distributed_environment,
+    initialize_model_parallel,
+)
+from vllm.utils.torch_utils import current_stream
 from vllm.v1.worker.gpu import pp_utils
+
+from ...utils import ensure_current_vllm_config, spawn_new_process_for_each_test
+
+
+@spawn_new_process_for_each_test
+def test_pp_handler_establishes_execution_stream(tmp_path):
+    """PP handoffs must wait on the stream later used by vLLM collectives.
+
+    A fresh single-rank group exercises real stream selection without loading
+    a model. Caching CUDA's initial stream before vLLM selects its dedicated
+    stream would leave sampled-token broadcasts waiting on the wrong producer.
+    """
+    torch.cuda.set_device(0)
+    device = torch.device("cuda", 0)
+    handler = None
+    try:
+        init_distributed_environment(
+            world_size=1,
+            rank=0,
+            distributed_init_method=f"file://{tmp_path}/dist-init",
+            local_rank=0,
+            backend="nccl",
+            timeout=timedelta(seconds=60),
+        )
+        with ensure_current_vllm_config():
+            initialize_model_parallel()
+            handler = pp_utils.PPHandler(4, 0, device)
+            execution_stream = current_stream()
+            assert handler.main_stream == execution_stream
+            assert torch.cuda.current_stream(device) == execution_stream
+    finally:
+        if handler is not None:
+            torch.distributed.destroy_process_group(handler.broadcast_group)
+        cleanup_dist_env_and_memory()
 
 
 def _batch(

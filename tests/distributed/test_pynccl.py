@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import ctypes
 import os
 
 import multiprocess as mp
@@ -21,6 +22,7 @@ from vllm.distributed.parallel_state import (
     graph_capture,
     init_distributed_environment,
 )
+from vllm.utils.nccl import find_nccl_library
 from vllm.utils.system_utils import update_environment_variables
 
 mp.set_start_method("spawn", force=True)
@@ -526,6 +528,21 @@ def test_nccl_error_includes_last_error():
     # string is only "invalid argument". The reason is in ncclGetLastError().
     with pytest.raises(RuntimeError, match="out argument is NULL"):
         lib.NCCL_CHECK(lib._funcs["ncclGetUniqueId"](None))
+
+
+@pytest.mark.cpu_test
+def test_nccl_library_loads_with_optional_suspend_resume_symbols():
+    """Older NCCL can serve collectives without communicator suspension APIs."""
+    cuda_initialized = torch.cuda.is_initialized()
+    raw_library = ctypes.CDLL(find_nccl_library())
+    lib = NCCLLibrary()
+
+    assert lib.ncclGetRawVersion() > 20000
+    for symbol in ("ncclCommInitRank", "ncclAllReduce", "ncclSend", "ncclRecv"):
+        assert lib.has_symbol(symbol)
+    for symbol in ("ncclCommSuspend", "ncclCommResume"):
+        assert lib.has_symbol(symbol) == hasattr(raw_library, symbol)
+    assert torch.cuda.is_initialized() == cuda_initialized
 
 
 def test_pynccl_suspend_resume_idempotent():

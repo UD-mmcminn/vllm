@@ -430,12 +430,9 @@ class NCCLLibrary:
                         # Only used to enrich error messages.
                         continue
                     elif func.name in ("ncclCommSuspend", "ncclCommResume"):
-                        # RCCL doesn't export these; NCCL >= 2.29.7 does, and
-                        # vLLM's CUDA path already requires that version.
-                        # PyNcclCommunicator checks has_symbol() before
-                        # calling either.
-                        if current_platform.is_rocm():
-                            continue
+                        # Older NCCL and RCCL may lack these optional APIs.
+                        # PyNcclCommunicator guards suspension with has_symbol().
+                        continue
                     raise
             NCCLLibrary.path_to_dict_mapping[so_file] = _funcs
         self._funcs = NCCLLibrary.path_to_dict_mapping[so_file]

@@ -31,6 +31,10 @@ endif()
 
 # CUDA by default, can be overridden by using -DVLLM_TARGET_DEVICE=... (used by setup.py)
 set(VLLM_TARGET_DEVICE "cuda" CACHE STRING "Target device backend for vLLM")
+option(VLLM_FLASH_NEXT_SM70 "Build only FP16 Flash Next kernels for Volta" OFF)
+if(VLLM_FLASH_NEXT_SM70 AND NOT VLLM_TARGET_DEVICE STREQUAL "cuda")
+  message(FATAL_ERROR "VLLM_FLASH_NEXT_SM70 requires VLLM_TARGET_DEVICE=cuda")
+endif()
 if (VLLM_TARGET_DEVICE STREQUAL "rocm" OR "$ENV{VLLM_KERNEL_SYMBOL_MAP}" STREQUAL "1")
   set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 endif()
@@ -116,7 +120,14 @@ find_package(Torch REQUIRED)
 
 # Supported NVIDIA architectures.
 # This check must happen after find_package(Torch) because that's when CMAKE_CUDA_COMPILER_VERSION gets defined
-if(DEFINED CMAKE_CUDA_COMPILER_VERSION AND
+if(VLLM_FLASH_NEXT_SM70)
+  if(NOT DEFINED CMAKE_CUDA_COMPILER_VERSION OR
+     CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.0 OR
+     CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+    message(FATAL_ERROR "VLLM_FLASH_NEXT_SM70 requires a CUDA 12.x compiler")
+  endif()
+  set(CUDA_SUPPORTED_ARCHS "7.0")
+elseif(DEFINED CMAKE_CUDA_COMPILER_VERSION AND
    CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.4)
   # Rubin (10.7) can run SM100 family code, but CUDA 13.4 also supports
   # targeting it directly.
@@ -222,6 +233,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
   clear_cuda_gencode_flags(CUDA_ARCH_FLAGS)
   warn_if_ptx_arch_requested("${CUDA_ARCH_FLAGS}")
   extract_unique_cuda_archs_ascending(CUDA_ARCHS "${CUDA_ARCH_FLAGS}")
+  if(VLLM_FLASH_NEXT_SM70 AND NOT "${CUDA_ARCHS}" STREQUAL "7.0")
+    message(FATAL_ERROR
+      "VLLM_FLASH_NEXT_SM70 requires TORCH_CUDA_ARCH_LIST=7.0; got ${CUDA_ARCHS}")
+  endif()
   message(STATUS "CUDA target architectures: ${CUDA_ARCHS}")
   # Filter the target architectures by the supported supported archs
   # since for some files we will build for all CUDA_ARCHS.
@@ -363,6 +378,11 @@ endif()
 #
 # Legacy _C extension (ROCm only — CUDA ops migrated to _C_stable_libtorch)
 #
+
+if(VLLM_FLASH_NEXT_SM70)
+  include(cmake/flash_next_sm70.cmake)
+  return()
+endif()
 
 if(VLLM_GPU_LANG STREQUAL "HIP")
   set(VLLM_EXT_SRC

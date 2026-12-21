@@ -7,6 +7,7 @@ from importlib import import_module
 
 import torch
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.platforms import current_platform
@@ -220,6 +221,12 @@ class ApplyRotaryEmb(CustomOp):
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> torch.Tensor:
+        if envs.VLLM_FLASH_NEXT_SM70:
+            # Match CUDA rotary's FP32 arithmetic and single output rounding.
+            return self.forward_static(
+                x, cos, sin, self.is_neox_style, enable_fp32_compute=True
+            )
+
         from vllm.vllm_flash_attn.layers.rotary import apply_rotary_emb
 
         x, cos, sin, origin_shape, origin_dtype = self._pre_process(x, cos, sin)

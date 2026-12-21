@@ -822,6 +822,42 @@ def invoke_fused_moe_triton_kernel(
     assert sorted_token_ids is None or sorted_token_ids.stride(0) == 1
     assert not (A_is_sorted or C_is_sorted) or sorted_token_ids is not None
 
+    if (
+        envs.VLLM_FLASH_NEXT_SM70
+        and envs.VLLM_FLASH_NEXT_SM70_NATIVE_MOE
+        and A.device.type == "cuda"
+        and A.dtype == B.dtype == C.dtype == torch.float16
+        and A.is_contiguous()
+        and B.is_contiguous()
+        and C.is_contiguous()
+        and A_scale is None
+        and B_scale is None
+        and B_bias is None
+        and block_shape is None
+        and not (use_fp8_w8a8 or use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16)
+        and not (A_is_sorted or C_is_sorted)
+        and (topk_weights is None or topk_weights.dtype == torch.float32)
+        and expert_ids.dtype == torch.int32
+        and (sorted_token_ids is None or sorted_token_ids.dtype == torch.int32)
+        and B.size(1) % 16 == B.size(2) % 16 == 0
+        and config["BLOCK_SIZE_M"] % 16 == 0
+    ):
+        logger.info_once("Using native SM70 expert GEMMs with FP32 accumulation")
+        torch.ops._moe_C.flash_next_sm70_moe(
+            A,
+            B,
+            C,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            mul_routed_weight,
+            top_k,
+            config["BLOCK_SIZE_M"],
+            C.size(0) <= 16 and (B.size(2) >= 1024 or C.size(0) <= 4),
+        )
+        return
+
     if use_fp8_w8a8:
         SWAP_AB = enable_swap_ab(config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"])
     else:
@@ -1458,6 +1494,23 @@ def get_default_config(
             config = {"BLOCK_SIZE_M": 32, "GROUP_SIZE_M": 1, "SPLIT_K": 1}
         else:
             config = {"BLOCK_SIZE_M": 64, "GROUP_SIZE_M": 1, "SPLIT_K": 1}
+    elif (
+        dtype is None
+        and block_shape is None
+        and current_platform.is_cuda()
+        and envs.VLLM_FLASH_NEXT_SM70
+    ):
+        # Keep Volta's sparse expert tiles within its register/shared-memory
+        # budget instead of using the Ampere-oriented deeper pipeline.
+        config = {
+            "BLOCK_SIZE_M": 16 if M <= E else 64,
+            "BLOCK_SIZE_N": 32 if M <= E else 64,
+            "BLOCK_SIZE_K": 64 if M <= E else 32,
+            "GROUP_SIZE_M": 1 if M <= E else 8,
+            "SPLIT_K": 1,
+            "num_warps": 4,
+            "num_stages": 2,
+        }
     else:
         # General defaults for bf16/fp16 and fp8 per-tensor.
         # Tile sizes scale with batch: small batches are memory-bound

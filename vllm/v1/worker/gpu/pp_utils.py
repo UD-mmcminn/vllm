@@ -12,7 +12,7 @@ import vllm.envs as envs
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
-from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.utils.torch_utils import async_tensor_h2d, current_stream
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
@@ -70,7 +70,8 @@ class PPHandler:
         self.max_sample_len = num_speculative_steps + 1
         self.num_speculative_steps = num_speculative_steps
         self.device = device
-        self.main_stream = torch.cuda.current_stream(device)
+        # Establish vLLM's stream before a later collective can lazily switch it.
+        self.main_stream = current_stream()
         self.broadcast_stream = torch.cuda.Stream(device)
 
         # On non-last ranks, a FIFO with one entry per in-flight step: the entry

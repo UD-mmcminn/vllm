@@ -66,6 +66,11 @@ def _get_priority_backends(moe_config: FusedMoEConfig) -> list[UnquantizedMoeBac
             UnquantizedMoeBackend.BATCHED_TRITON,
         ]
     elif current_platform.is_cuda():
+        if envs.VLLM_FLASH_NEXT_SM70:
+            # FlashInfer's expert kernels do not target Volta. Avoid importing
+            # their optional dependencies while probing an unsupported backend.
+            return [UnquantizedMoeBackend.TRITON]
+
         _AVAILABLE_BACKENDS = [
             UnquantizedMoeBackend.FLASHINFER_TRTLLM,
             UnquantizedMoeBackend.FLASHINFER_CUTLASS,

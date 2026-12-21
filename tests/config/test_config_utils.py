@@ -6,6 +6,7 @@ from enum import Enum
 
 import pytest
 
+from vllm.config.attention import AttentionConfig
 from vllm.config.cache import CacheConfig
 from vllm.config.scheduler import SchedulerConfig
 from vllm.config.utils import (
@@ -17,6 +18,15 @@ from vllm.config.utils import (
 )
 
 # Helpers
+
+
+@pytest.mark.parametrize(
+    "requested,default,expected",
+    [("auto", "fp16", "fp16"), ("fp16", "bf16", "fp16"), ("auto", "bf16", "bf16")],
+)
+def test_indexer_cache_dtype_accepts_fp16(requested, default, expected):
+    config = AttentionConfig(indexer_kv_dtype=requested)
+    assert config.resolve_indexer_kv_dtype(default) == expected
 
 
 def endswith_fqname(obj, suffix: str) -> bool:

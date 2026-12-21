@@ -1,0 +1,87 @@
+# syntax=docker/dockerfile:1.7
+# SPDX-License-Identifier: Apache-2.0
+# Build with the root of the flash-next-dgx2 checkout as the context.
+FROM ghcr.io/astral-sh/uv:0.13.9@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d AS uv
+FROM nvidia/cuda:12.9.1-devel-ubuntu24.04@sha256:020bc241a628776338f4d4053fed4c38f6f7f3d7eb5919fecb8de313bb8ba47c AS build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates libnuma-dev && rm -rf /var/lib/apt/lists/*
+COPY --from=uv /uv /usr/local/bin/uv
+ENV UV_PYTHON_INSTALL_DIR=/opt/flash-next/python \
+    UV_LINK_MODE=copy \
+    VIRTUAL_ENV=/opt/flash-next/.venv \
+    CUDA_HOME=/usr/local/cuda-12.9
+ENV PATH="${VIRTUAL_ENV}/bin:${CUDA_HOME}/bin:${PATH}"
+WORKDIR /src
+COPY requirements/flash-next-sm70.txt /tmp/flash-next-sm70.txt
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv venv --managed-python --python 3.12.16 "$VIRTUAL_ENV" && \
+    uv pip install --python "$VIRTUAL_ENV/bin/python" --no-deps -r /tmp/flash-next-sm70.txt
+
+COPY CMakeLists.txt MANIFEST.in LICENSE README.md pyproject.toml setup.py ./
+COPY tools/build_rust.py tools/
+COPY cmake/ cmake/
+COPY csrc/ csrc/
+COPY requirements/ requirements/
+COPY vllm/ vllm/
+ARG MAX_JOBS=4
+ENV CUDA_VISIBLE_DEVICES="" \
+    VLLM_TARGET_DEVICE=cuda \
+    VLLM_FLASH_NEXT_SM70=1 \
+    VLLM_REQUIRE_RUST_FRONTEND=0 \
+    TORCH_CUDA_ARCH_LIST=7.0 \
+    NVCC_THREADS=1 \
+    VLLM_VERSION_OVERRIDE=0.34.0+dgx2.sm70
+RUN --network=none python -m build --wheel --no-isolation --outdir /wheels && \
+    uv pip install --offline --python "$VIRTUAL_ENV/bin/python" --no-deps /wheels/*.whl && \
+    uv pip check --offline --python "$VIRTUAL_ENV/bin/python"
+RUN --network=none set -eu; \
+    for name in _C _moe_C; do \
+        cuobjdump -lelf "$VIRTUAL_ENV"/lib/python3.12/site-packages/vllm/"${name}"_stable_libtorch*.so | grep 'sm_70\.cubin'; \
+    done
+
+FROM nvidia/cuda:12.9.1-base-ubuntu24.04@sha256:29e5e3425e2e0f5a4e97c9fb4695ba4887cd78210a43cf94c3bcafc6ab01c5e6 AS server
+# Keep a host compiler and ptxas for Triton JIT. CUDA drivers come from the node.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates gcc g++ libc6-dev libgomp1 libibverbs1 libnuma1 libglib2.0-0t64 && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd --uid 10001 --user-group --create-home vllm
+COPY --from=build /usr/local/cuda-12.9/bin/ptxas /usr/local/cuda-12.9/bin/ptxas
+WORKDIR /opt/flash-next
+COPY --from=build /opt/flash-next/ ./
+COPY tools/serve_flash_next_dgx2.sh tools/
+ENV HOME=/home/vllm \
+    VIRTUAL_ENV=/opt/flash-next/.venv \
+    CUDA_HOME=/usr/local/cuda-12.9 \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    FLASH_NEXT_MODEL=/models/flash-next \
+    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+    VLLM_FLASH_NEXT_SM70=1 VLLM_USE_FLASHINFER_SAMPLER=0 \
+    VLLM_CACHE_ROOT=/tmp/cache/compile/vllm \
+    TRITON_CACHE_DIR=/tmp/cache/compile/triton \
+    TORCHINDUCTOR_CACHE_DIR=/tmp/cache/compile/inductor \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1
+ENV PATH="${VIRTUAL_ENV}/bin:${CUDA_HOME}/bin:${PATH}" \
+    TRITON_PTXAS_PATH="${CUDA_HOME}/bin/ptxas" \
+    VLLM_NCCL_SO_PATH="${VIRTUAL_ENV}/lib/python3.12/site-packages/nvidia/nccl/lib/libnccl.so.2"
+USER 10001:10001
+# Test the installed wheel as the serving user. The driver stub exists only in this RUN.
+RUN --network=none --mount=type=bind,from=build,source=/usr/local/cuda-12.9/targets/x86_64-linux/lib/stubs,target=/cuda-stubs \
+    --mount=type=tmpfs,target=/tmp <<'SH'
+set -eu
+ln -s /cuda-stubs/libcuda.so /tmp/libcuda.so.1
+export LD_LIBRARY_PATH="/tmp:${LD_LIBRARY_PATH:-}" CUDA_VISIBLE_DEVICES=""
+test -r "$VLLM_NCCL_SO_PATH"
+ptxas --version
+python - <<'PY'
+import torch
+import vllm._C_stable_libtorch
+import vllm._moe_C_stable_libtorch
+from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpForConditionalGeneration
+assert "sm_70" in torch._C._cuda_getArchFlags().split()
+assert hasattr(torch.ops._moe_C, "flash_next_sm70_moe")
+PY
+vllm serve --help >/dev/null
+SH
+EXPOSE 8000
+ENTRYPOINT ["bash", "/opt/flash-next/tools/serve_flash_next_dgx2.sh"]

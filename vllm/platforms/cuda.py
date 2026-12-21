@@ -368,6 +368,23 @@ class CudaPlatformBase(Platform):
         parallel_config = vllm_config.parallel_config
         model_config = vllm_config.model_config
 
+        if envs.VLLM_FLASH_NEXT_SM70 and model_config is not None:
+            if model_config.hf_config.model_type != "qwen4_exp":
+                raise ValueError("The SM70 build supports only Qwen4Exp models")
+            if model_config.dtype != torch.float16:
+                raise ValueError("The SM70 build requires --dtype half")
+            if model_config.quantization is not None:
+                raise ValueError("The SM70 build requires unquantized weights")
+            if not model_config.enforce_eager:
+                from vllm.config.compilation import CompilationMode
+
+                if vllm_config.compilation_config.mode != CompilationMode.NONE:
+                    raise ValueError(
+                        "SM70 graph replay requires --compilation-config.mode=0"
+                    )
+            if vllm_config.cache_config.cache_dtype not in ("auto", "float16"):
+                raise ValueError("The SM70 build requires an FP16 KV cache")
+
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "vllm.v1.worker.gpu_worker.Worker"
 

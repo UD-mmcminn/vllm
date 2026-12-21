@@ -70,6 +70,11 @@ def _is_sm90() -> bool:
     return current_platform.get_device_capability() == (9, 0)
 
 
+@lru_cache(maxsize=1)
+def _is_pre_ampere() -> bool:
+    return not current_platform.has_device_capability(80)
+
+
 @triton.jit(do_not_specialize=["num_rows", "num_requests"])
 def _qsa_sparse_paged_gqa_splitk_kernel(
     q_ptr,
@@ -598,7 +603,14 @@ def _select_config(
     and sm_90 (Hopper) to _select_sm90_config.
     """
     base_programs = num_rows * num_kv_heads
-    if _is_sm120():
+    if _is_pre_ampere():
+        # Adapted from 1CatAI/1Cat-vLLM 022349e475dfc205015a690d63fe3b1726f3cac3,
+        # ops/qsa.py:_qsa_sparse_launch_profile (Apache-2.0). Narrow tiles
+        # keep D=256 within Volta's shared-memory budget; four warps avoid
+        # the newer architectures' one-warp MMA configurations.
+        BLOCK_N, num_warps = 16, 4
+        target_splits = 64 if base_programs <= 24 else 8
+    elif _is_sm120():
         BLOCK_N, target_splits, num_warps = _select_sm120_config(
             base_programs, use_prefill_config, is_fp8
         )
@@ -648,7 +660,7 @@ def qsa_sparse_paged_attention(
     *,
     output_gate: torch.Tensor,
 ) -> torch.Tensor:
-    """Run sparse GQA directly over paged BF16 or FP8-e4m3 K/V caches.
+    """Run sparse GQA over paged FP16, BF16 or FP8-e4m3 K/V caches.
 
     An fp8 cache is a native e4m3 view on sm_89+ and the raw uint8 storage
     below sm_89 (no Triton fp8e4nv pointer type there); the kernel dequantizes
@@ -679,9 +691,9 @@ def qsa_sparse_paged_attention(
         raise ValueError("QSA sparse attention requires valid grouped-query heads")
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
-    assert q.dtype == torch.bfloat16
+    assert q.dtype in (torch.float16, torch.bfloat16)
     assert k_cache.dtype == v_cache.dtype
-    is_fp8 = k_cache.dtype != torch.bfloat16
+    is_fp8 = k_cache.dtype not in (torch.float16, torch.bfloat16)
     if is_fp8:
         assert k_scale is not None and v_scale is not None
         # Host pre-multiply: fold the K dequant scale into the attention scale
@@ -696,6 +708,7 @@ def qsa_sparse_paged_attention(
         else:
             assert k_cache.dtype == torch.float8_e4m3fn
     else:
+        assert k_cache.dtype == q.dtype
         softmax_scale = head_dim**-0.5
         output_scale = 1.0
     assert logical_indices.dtype == block_table.dtype == torch.int32
@@ -827,6 +840,7 @@ def warmup_qsa_sparse_paged_attention(
         else torch.uint8
     )
     cache_dtype = fp8_dtype if is_fp8 else key_cache.dtype
+    query_dtype = torch.bfloat16 if is_fp8 else key_cache.dtype
     num_kv_heads = key_cache.shape[2]
     group_size = num_query_heads // num_kv_heads
     block_m = triton.next_power_of_2(group_size)
@@ -845,9 +859,7 @@ def warmup_qsa_sparse_paged_attention(
     # on the kernels, so any value here compiles the only variant.
     num_rows = 16
     num_requests = 16
-    q_ptr = TritonWarmupTensor(
-        torch.bfloat16, shape=(num_rows, num_query_heads, head_dim)
-    )
+    q_ptr = TritonWarmupTensor(query_dtype, shape=(num_rows, num_query_heads, head_dim))
     k_cache_ptr = TritonWarmupTensor(
         cache_dtype,
         shape=tuple(key_cache.shape),
@@ -867,11 +879,11 @@ def warmup_qsa_sparse_paged_attention(
     )
     token_to_req_ptr = TritonWarmupTensor(torch.int32)
     output_ptr = TritonWarmupTensor(
-        torch.bfloat16, shape=(num_rows, num_query_heads, head_dim)
+        query_dtype, shape=(num_rows, num_query_heads, head_dim)
     )
     # The output gate is mandatory at runtime; warm the gated specialization.
     output_gate_ptr = TritonWarmupTensor(
-        torch.bfloat16, shape=(num_rows, num_query_heads, head_dim)
+        query_dtype, shape=(num_rows, num_query_heads, head_dim)
     )
     head_stride = head_dim
     row_stride = num_query_heads * head_dim

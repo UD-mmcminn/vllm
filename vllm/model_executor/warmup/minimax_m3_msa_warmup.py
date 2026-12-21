@@ -9,21 +9,12 @@ from vllm.logger import init_logger
 from vllm.model_executor.warmup.attention_warmup import (
     mixed_batch_attention_warmup,
 )
-from vllm.models.minimax_m3.nvidia.indexer_msa import MiniMaxM3IndexerMSAImpl
-from vllm.models.minimax_m3.nvidia.indexer_nvfp4 import MiniMaxM3IndexerNvfp4Impl
-from vllm.models.minimax_m3.nvidia.model import MiniMaxM3SparseAttention
-from vllm.models.minimax_m3.nvidia.msa_cutlass_sparse_decode import (
-    NVFP4_BLOCK_SCALE_SHIFT,
-    uses_q8kv4_decode,
-)
-from vllm.models.minimax_m3.nvidia.sparse_attention_msa import (
-    MiniMaxM3SparseMSABaseImpl,
-)
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.models.minimax_m3.nvidia.model import MiniMaxM3SparseAttention
     from vllm.v1.worker.gpu_worker import Worker
 
 logger = init_logger(__name__)
@@ -33,9 +24,19 @@ _MSA_KV_CACHE_DTYPES = ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4")
 
 
 def _msa_prebuild_kwargs(
-    vllm_config: "VllmConfig", module: MiniMaxM3SparseAttention
+    vllm_config: "VllmConfig", module: "MiniMaxM3SparseAttention"
 ) -> dict[str, Any] | None:
     """``fmha_sm100.warmup`` arguments for the kernels this rank can request."""
+    from vllm.models.minimax_m3.nvidia.indexer_msa import MiniMaxM3IndexerMSAImpl
+    from vllm.models.minimax_m3.nvidia.indexer_nvfp4 import MiniMaxM3IndexerNvfp4Impl
+    from vllm.models.minimax_m3.nvidia.msa_cutlass_sparse_decode import (
+        NVFP4_BLOCK_SCALE_SHIFT,
+        uses_q8kv4_decode,
+    )
+    from vllm.models.minimax_m3.nvidia.sparse_attention_msa import (
+        MiniMaxM3SparseMSABaseImpl,
+    )
+
     impl = module.impl
     indexer = module.indexer.impl
     msa = (
@@ -81,6 +82,13 @@ def _msa_prebuild_kwargs(
 
 @instrument(span_name="MiniMax M3 MSA warmup")
 def minimax_m3_msa_warmup(worker: "Worker") -> None:
+    if not (
+        current_platform.is_cuda() and current_platform.is_device_capability_family(100)
+    ):
+        return
+
+    from vllm.models.minimax_m3.nvidia.model import MiniMaxM3SparseAttention
+
     sparse_module = next(
         (
             module
@@ -90,10 +98,6 @@ def minimax_m3_msa_warmup(worker: "Worker") -> None:
         None,
     )
     if sparse_module is None:
-        return
-    if not (
-        current_platform.is_cuda() and current_platform.is_device_capability_family(100)
-    ):
         return
 
     logger.info("Warming up MiniMax M3 MSA kernels.")

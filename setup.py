@@ -60,6 +60,8 @@ rust_build = load_module_from_path(
 
 VLLM_TARGET_DEVICE = envs.VLLM_TARGET_DEVICE
 USE_PRECOMPILED_EXTENSIONS = envs.VLLM_USE_PRECOMPILED
+if envs.VLLM_FLASH_NEXT_SM70 and USE_PRECOMPILED_EXTENSIONS:
+    raise ValueError("VLLM_FLASH_NEXT_SM70 requires building extensions from source")
 # VLLM_USE_PRECOMPILED implies precompiled rust frontend too.
 USE_PRECOMPILED_RUST_FRONTEND = (
     envs.VLLM_USE_PRECOMPILED or envs.VLLM_USE_PRECOMPILED_RUST
@@ -69,6 +71,9 @@ USE_PRECOMPILED_RUST_FRONTEND = (
 def should_require_rust_frontend() -> bool:
     value = os.getenv("VLLM_REQUIRE_RUST_FRONTEND", "")
     return value.lower() not in ("", "0", "false", "no")
+
+
+BUILD_RUST_FRONTEND = not envs.VLLM_FLASH_NEXT_SM70 or should_require_rust_frontend()
 
 
 def get_precompiled_rust_extension_paths() -> list[Path]:
@@ -270,6 +275,7 @@ class cmake_build_ext(build_ext):
         cmake_args = [
             f"-DCMAKE_BUILD_TYPE={cfg}",
             f"-DVLLM_TARGET_DEVICE={VLLM_TARGET_DEVICE}",
+            f"-DVLLM_FLASH_NEXT_SM70={'ON' if envs.VLLM_FLASH_NEXT_SM70 else 'OFF'}",
         ]
 
         verbose = envs.VERBOSE
@@ -345,6 +351,9 @@ class cmake_build_ext(build_ext):
             subprocess.check_output(["cmake", "--version"])
         except OSError as e:
             raise RuntimeError("Cannot find CMake executable") from e
+
+        if envs.VLLM_BUILD_DIR:
+            self.build_temp = str(Path(envs.VLLM_BUILD_DIR).expanduser().resolve())
 
         # Create build directory if it does not exist.
         if not os.path.exists(self.build_temp):
@@ -422,7 +431,7 @@ class cmake_build_ext(build_ext):
             os.makedirs(os.path.dirname(dst_file), exist_ok=True)
             self.copy_file(file, dst_file)
 
-        if _is_cuda() or _is_hip():
+        if (_is_cuda() or _is_hip()) and not envs.VLLM_FLASH_NEXT_SM70:
             # copy vllm/third_party/triton_kernels/**/*.py from self.build_lib
             # to current directory so that they can be included in the editable
             # build
@@ -1492,6 +1501,11 @@ def get_requirements() -> list[str]:
     if _no_device():
         requirements = _read_requirements("common.txt")
     elif _is_cuda():
+        if envs.VLLM_FLASH_NEXT_SM70:
+            return _read_requirements("common.txt") + [
+                "torch==2.14.0",
+                "torchvision==0.29.0",
+            ]
         requirements = _read_requirements("cuda.txt")
         cuda_major, cuda_minor = torch.version.cuda.split(".")
         modified_requirements = []
@@ -1552,7 +1566,8 @@ if _is_cuda() or _is_hip():
     ext_modules.append(CMakeExtension(name="vllm.cumem_allocator"))
     # Optional since this doesn't get built (produce an .so file). This is just
     # copying the relevant .py files from the source repository.
-    ext_modules.append(CMakeExtension(name="vllm.triton_kernels", optional=True))
+    if not envs.VLLM_FLASH_NEXT_SM70:
+        ext_modules.append(CMakeExtension(name="vllm.triton_kernels", optional=True))
 
 if not _is_xpu():
     ext_modules.append(CMakeExtension(name="vllm.spinloop"))
@@ -1561,7 +1576,7 @@ if not _is_xpu():
 if _is_hip():
     ext_modules.append(CMakeExtension(name="vllm._rocm_C"))
 
-if _is_cuda():
+if _is_cuda() and not envs.VLLM_FLASH_NEXT_SM70:
     ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
     if USE_PRECOMPILED_EXTENSIONS or (
         CUDA_HOME and get_nvcc_cuda_version() >= Version("12.3")
@@ -1661,7 +1676,11 @@ def add_vllm_package_data(filename: str) -> None:
 
 
 # PEP 517 invokes setup.py for metadata before invoking the actual build.
-if USE_PRECOMPILED_RUST_FRONTEND and not is_metadata_only_build():
+if (
+    BUILD_RUST_FRONTEND
+    and USE_PRECOMPILED_RUST_FRONTEND
+    and not is_metadata_only_build()
+):
     wheel_url, download_filename = precompiled_wheel_utils.determine_wheel_url()
     patch = precompiled_wheel_utils.extract_precompiled_and_patch_package(
         wheel_url,
@@ -1690,7 +1709,7 @@ else:
         if USE_PRECOMPILED_EXTENSIONS
         else cmake_build_ext,
     }
-if (
+if BUILD_RUST_FRONTEND and (
     USE_PRECOMPILED_RUST_FRONTEND
     or PRECOMPILED_RUST_FRONTEND_PATH.exists()
     or has_precompiled_rust_extensions()
@@ -1704,8 +1723,10 @@ rust_build.prepare_build_environment()
 
 # Rust artifacts, built via setuptools-rust and installed into the package
 # directory alongside the Python modules.
-rust_extensions = rust_build.rust_extensions(
-    optional=not should_require_rust_frontend()
+rust_extensions = (
+    rust_build.rust_extensions(optional=not should_require_rust_frontend())
+    if BUILD_RUST_FRONTEND
+    else []
 )
 
 setup(

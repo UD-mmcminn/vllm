@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import Any
+from typing import Any, NoReturn
 
 import vllm.envs as envs
 from vllm.logger import init_logger
@@ -21,11 +21,24 @@ _ROCM_FLASH_ATTN_AVAILABLE = False
 
 if current_platform.is_cuda():
     from vllm._custom_ops import reshape_and_cache_flash
-    from vllm.vllm_flash_attn import (  # type: ignore[attr-defined]
-        compile_flash_attn_varlen_func_from_specs,
-        flash_attn_varlen_func,
-        get_scheduler_metadata,
-    )
+
+    if envs.VLLM_FLASH_NEXT_SM70:
+
+        def _flash_attention_unavailable(*args: Any, **kwargs: Any) -> NoReturn:
+            raise RuntimeError(
+                "FlashAttention is unavailable in the Flash Next SM70 build; "
+                "use the Qwen4Exp QSA backend."
+            )
+
+        flash_attn_varlen_func = _flash_attention_unavailable
+        compile_flash_attn_varlen_func_from_specs = None
+        get_scheduler_metadata = _flash_attention_unavailable
+    else:
+        from vllm.vllm_flash_attn import (  # type: ignore[attr-defined]
+            compile_flash_attn_varlen_func_from_specs,
+            flash_attn_varlen_func,
+            get_scheduler_metadata,
+        )
 
 elif current_platform.is_xpu():
     from vllm import _custom_ops as ops
@@ -80,6 +93,8 @@ def get_flash_attn_version(
     kv_cache_block_size: int | None = None,
     supports_fa4_hd256: bool = False,
 ) -> int | None:
+    if envs.VLLM_FLASH_NEXT_SM70:
+        return None
     if current_platform.is_xpu():
         return 2
     if current_platform.is_rocm():
@@ -269,6 +284,8 @@ def _fa4_hd256_fallback_reason(
 
 
 def is_fa_version_supported(fa_version: int) -> bool:
+    if envs.VLLM_FLASH_NEXT_SM70:
+        return False
     try:
         from vllm.vllm_flash_attn.flash_attn_interface import (
             is_fa_version_supported as _is_fa_version_supported,
@@ -365,6 +382,8 @@ def is_flash_attn_varlen_func_available() -> bool:
         bool: True if a working flash_attn_varlen_func implementation is available.
 
     """
+    if envs.VLLM_FLASH_NEXT_SM70:
+        return False
     if current_platform.is_cuda() or current_platform.is_xpu():
         # CUDA and XPU always have flash_attn_varlen_func available
         return True

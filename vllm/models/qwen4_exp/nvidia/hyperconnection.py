@@ -22,6 +22,8 @@ Typical usage inside a transformer decoder layer::
     )
 """
 
+from collections.abc import Iterable
+
 import torch
 from torch import nn
 
@@ -30,7 +32,7 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
 )
-from vllm.model_executor.models.utils import maybe_prefix
+from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
 from vllm.platforms import current_platform
 
 from ..common.hyperconnection import (
@@ -226,6 +228,15 @@ class GatedResidual(nn.Module):
         injection: torch.Tensor | None,
     ) -> torch.Tensor:
         return hc_combine(hidden_states, block_output, injection, self.hc_count)
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loaded = AutoWeightsLoader(self).load_weights(weights)
+        if self.use_combine and self.pad_size:
+            # The final physical shard is alignment padding, absent on disk.
+            weight = self.input_mix_weight_down_block_inject.weight
+            padding = weight.new_zeros((self.pad_size, self.hyper_hidden_size))
+            weight.weight_loader(weight, padding, 2)
+        return loaded
 
     @property
     def hyper_hidden_size(self) -> int:

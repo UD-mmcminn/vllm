@@ -18,6 +18,12 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
 )
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.models.qwen4_exp.nvidia.hyperconnection import (
+    GatedResidual,
+    HyperConnectionConfig,
+)
+from vllm.models.qwen4_exp.nvidia.model import _EXTRA_WEIGHTS_MAPPER
 
 HIDDEN = 8
 HEAD = 2
@@ -124,3 +130,128 @@ def test_loader_lists_missing_shards_as_weights_not_loaded():
         loader.track_weights_loading(model, loaded)
     assert "'layer.qkv_proj.weight.k'" in str(exc.value)
     assert "'layer.qkv_proj.weight.v'" in str(exc.value)
+
+
+def make_hc_model(
+    dtype: torch.dtype, *, lowrank: int = 16, use_combine: bool = True
+) -> nn.Module:
+    model = nn.Module()
+    name = "attn_hyper_connection" if use_combine else "hyper_connection_mixer"
+    model.add_module(
+        name,
+        GatedResidual(
+            HyperConnectionConfig(
+                hidden_size=8, hc_count=4, hc_lowrank=lowrank, params_dtype=dtype
+            ),
+            use_combine=use_combine,
+            prefix=name,
+        ),
+    )
+    return model
+
+
+def hc_checkpoint(model: nn.Module, value: float) -> list[tuple[str, torch.Tensor]]:
+    name, hc = next(iter(model.named_children()))
+    dtype = hc.hc_norm.weight.dtype
+    weights = [
+        (f"{name}.hc_norm.weight", torch.full_like(hc.hc_norm.weight, value)),
+        (
+            f"{name}.input_mix_weight_down.weight",
+            torch.full((hc.hc_lowrank, hc.hyper_hidden_size), value + 1, dtype=dtype),
+        ),
+    ]
+    if hc.use_combine:
+        weights.append(
+            (
+                f"{name}.block_inject_weight.weight",
+                torch.full((hc.hc_count, hc.hyper_hidden_size), value + 2, dtype=dtype),
+            )
+        )
+    weights.append(
+        (
+            f"{name}.input_mix_weight_up.weight",
+            torch.full_like(hc.input_mix_weight_up.weight, value + 3),
+        )
+    )
+    return weights
+
+
+def load_hc(model: nn.Module, weights: list[tuple[str, torch.Tensor]]) -> set[str]:
+    return AutoWeightsLoader(model).load_weights(weights, mapper=_EXTRA_WEIGHTS_MAPPER)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_qwen4_hc_padding_initialized_on_each_load(dtype: torch.dtype):
+    """Checkpoint shards fill learned rows; each load writes synthetic padding."""
+    model = make_hc_model(dtype)
+    hc = model.attn_hyper_connection
+    packed = hc.input_mix_weight_down_block_inject.weight
+    learned_rows = hc.hc_lowrank + hc.hc_count
+    assert hc.pad_size == 12
+    tracker = DefaultModelLoader(LoadConfig())
+    for value in (1.0, 5.0):
+        # A reload must initialize the tail, rather than only mark it present.
+        with torch.no_grad():
+            packed[learned_rows:].fill_(17)
+        loaded = load_hc(model, hc_checkpoint(model, value))
+        tracker.track_weights_loading(model, loaded)
+        torch.testing.assert_close(
+            packed[: hc.hc_lowrank],
+            torch.full_like(packed[: hc.hc_lowrank], value + 1),
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            packed[hc.hc_lowrank : learned_rows],
+            torch.full_like(packed[hc.hc_lowrank : learned_rows], value + 2),
+            rtol=0,
+            atol=0,
+        )
+        assert torch.count_nonzero(packed[learned_rows:]).item() == 0
+        torch.testing.assert_close(
+            hc.hc_norm.weight, torch.full_like(hc.hc_norm.weight, value), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            hc.input_mix_weight_up.weight,
+            torch.full_like(hc.input_mix_weight_up.weight, value + 3),
+            rtol=0,
+            atol=0,
+        )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("reload", [False, True], ids=["first-load", "reload"])
+@pytest.mark.parametrize(
+    "missing_name,missing_shard",
+    [("input_mix_weight_down.weight", 0), ("block_inject_weight.weight", 1)],
+    ids=["missing-down", "missing-injection"],
+)
+def test_qwen4_hc_padding_does_not_hide_missing_learned_shards(
+    dtype: torch.dtype, reload: bool, missing_name: str, missing_shard: int
+):
+    model = make_hc_model(dtype)
+    tracker = DefaultModelLoader(LoadConfig())
+    if reload:
+        loaded = load_hc(model, hc_checkpoint(model, 1.0))
+        tracker.track_weights_loading(model, loaded)
+    weights = [
+        (name, tensor)
+        for name, tensor in hc_checkpoint(model, 5.0)
+        if name != f"attn_hyper_connection.{missing_name}"
+    ]
+    loaded = load_hc(model, weights)
+    with pytest.raises(ValueError, match="not initialized from checkpoint") as error:
+        tracker.track_weights_loading(model, loaded)
+    assert (
+        "attn_hyper_connection.input_mix_weight_down_block_inject."
+        f"weight.{missing_shard}"
+    ) in str(error.value)
+
+
+@pytest.mark.parametrize("lowrank,use_combine", [(12, True), (16, False)])
+def test_qwen4_hc_without_padding_loads_only_checkpoint_weights(lowrank, use_combine):
+    model = make_hc_model(torch.float16, lowrank=lowrank, use_combine=use_combine)
+    _, hc = next(iter(model.named_children()))
+    assert hc.pad_size == 0
+    loaded = load_hc(model, hc_checkpoint(model, 2.0))
+    DefaultModelLoader(LoadConfig()).track_weights_loading(model, loaded)

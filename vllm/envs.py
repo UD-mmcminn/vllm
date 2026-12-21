@@ -90,6 +90,10 @@ if TYPE_CHECKING:
     VLLM_VIDEO_LOADER_BACKEND: str = "opencv"
     VLLM_MEDIA_CONNECTOR: str = "http"
     VLLM_TARGET_DEVICE: str = "cuda"
+    VLLM_FLASH_NEXT_SM70: bool = False
+    VLLM_FLASH_NEXT_SM70_NATIVE_MOE: bool = True
+    VLLM_FLASH_NEXT_SM70_QUEUE_SPIN_US: float = 0.0
+    VLLM_BUILD_DIR: str | None = None
     VLLM_MAIN_CUDA_VERSION: str = "13.0"
     VLLM_FLOAT32_MATMUL_PRECISION: Literal["highest", "high", "medium"] = "highest"
     VLLM_BATCH_INVARIANT: bool = False
@@ -664,6 +668,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Target device of vLLM, supporting [cuda (by default),
     # rocm, cpu]
     "VLLM_TARGET_DEVICE": lambda: os.getenv("VLLM_TARGET_DEVICE", "cuda").lower(),
+    # Build the dedicated, unquantized FP16 Flash Next Volta extensions.
+    # Default: disabled. Requires CUDA 12.x and TORCH_CUDA_ARCH_LIST=7.0;
+    # excludes FlashAttention, CUTLASS and other newer-GPU build targets.
+    "VLLM_FLASH_NEXT_SM70": lambda: (
+        os.getenv("VLLM_FLASH_NEXT_SM70", "").strip().lower() in ("1", "true")
+    ),
+    "VLLM_FLASH_NEXT_SM70_NATIVE_MOE": lambda: (
+        os.getenv("VLLM_FLASH_NEXT_SM70_NATIVE_MOE", "1").strip().lower()
+        in ("1", "true")
+    ),
+    "VLLM_FLASH_NEXT_SM70_QUEUE_SPIN_US": lambda: float(
+        os.getenv("VLLM_FLASH_NEXT_SM70_QUEUE_SPIN_US", "0")
+    ),
+    # Optional persistent CMake build directory for source/editable builds.
+    # Default: setuptools' temporary build directory. Use separate directories
+    # when switching toolchains, PyTorch versions, or target architectures.
+    "VLLM_BUILD_DIR": lambda: os.getenv("VLLM_BUILD_DIR") or None,
     # Main CUDA version of vLLM. This follows PyTorch but can be overridden.
     "VLLM_MAIN_CUDA_VERSION": lambda: (
         os.getenv("VLLM_MAIN_CUDA_VERSION", "").lower() or "13.0"
